@@ -22,7 +22,6 @@ HIDDEN_MTU = 1400
 MIN_MTU = 576
 MAX_MTU = 1500
 MAX_VALUE = 128
-ATTR_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789-"
 
 
 def _text(value, limit):
@@ -51,8 +50,6 @@ def _attribute_name(value):
     text = _text(value, 32)
     if text[0] not in "abcdefghijklmnopqrstuvwxyz":
         raise ValueError(ERROR)
-    if any(char not in ATTR_CHARS for char in text):
-        raise ValueError(ERROR)
     return text
 
 
@@ -67,7 +64,9 @@ def _value(value):
 
 def canonical_message(message):
     """Serialize a submitted message into comparable canonical bytes."""
-    return json.dumps(message, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        message, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def digest_of(message):
@@ -103,13 +102,15 @@ def parse_header(raw):
     if not isinstance(tunnel, dict) or set(tunnel) != {"id", "version", "mtu"}:
         raise ValueError(ERROR)
     version = _count(tunnel["version"], 1, 15)
+    if version not in VERSIONS:
+        raise ValueError(ERROR)
     message = raw["message"]
     if not isinstance(message, dict) or set(message) != {"type", "avps"}:
         raise ValueError(ERROR)
     kind = _text(message["type"], 24)
     if kind not in MESSAGE_TYPES:
         raise ValueError(ERROR)
-    if not isinstance(message["avps"], list):
+    if not isinstance(message["avps"], list) or len(message["avps"]) < 1:
         raise ValueError(ERROR)
     return {
         "state": "header",
@@ -146,11 +147,11 @@ def check_avps(state):
         hidden = _flag(entry["hidden"])
         value = _value(entry["value"])
         if vendor == 0:
-            known = True
+            known = attr in IETF_AVPS
         elif vendor in VENDORS:
             known = attr in VENDOR_AVPS[str(vendor)]
         else:
-            known = True
+            known = False
         if not known:
             if mandatory:
                 raise ValueError(ERROR)
@@ -165,6 +166,8 @@ def check_avps(state):
                 "value": value,
             }
         )
+    if len(kept) > MAX_AVPS:
+        raise ValueError(ERROR)
     out = dict(state)
     out["avps"] = kept
     out["dropped"] = dropped
@@ -179,9 +182,16 @@ def check_hidden(state):
     if state.get("state") != "avps":
         return state
     hidden = [item for item in state["avps"] if item["hidden"]]
-    for item in hidden:
+    if hidden:
         if state["tunnel"]["version"] != 3:
             raise ValueError(ERROR)
+        if state["tunnel"]["mtu"] < HIDDEN_MTU:
+            raise ValueError(ERROR)
+        if len(hidden) > MAX_HIDDEN:
+            raise ValueError(ERROR)
+        for item in hidden:
+            if item["vendor"] != 0 or item["attr"] != "proxy-auth":
+                raise ValueError(ERROR)
     out = dict(state)
     out["hidden"] = len(hidden)
     out["state"] = "hidden"
@@ -194,7 +204,7 @@ def check_budget(state):
     """Check that control messages carry the mandatory message type attribute."""
     if state.get("state") != "hidden":
         return state
-    if state["type"] == "control-reply":
+    if state["type"] in CONTROL_TYPES:
         names = [item["attr"] for item in state["avps"] if item["vendor"] == 0]
         if "message-type" not in names:
             raise ValueError(ERROR)
@@ -210,7 +220,7 @@ def _reject(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "type": "",
         "tunnel": 0,
         "kept": 0,
